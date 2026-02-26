@@ -34,10 +34,11 @@ Pipeline per processed frame
 
 Usage
 ─────
-  python live_camera.py                         # webcam 0, CAM_01, 5 fps
+  python live_camera.py                         # webcam 0, CAM_01, auto fps
   python live_camera.py --camera 1              # second webcam
   python live_camera.py --camera rtsp://...     # RTSP stream
-  python live_camera.py --fps 10 --no-display   # headless at 10 fps
+  python live_camera.py --camera video.mp4      # video file
+  python live_camera.py --fps 30 --no-display   # headless at 30 fps
   python live_camera.py --max-frames 60         # process 60 frames then exit
 
 Environment (.env required)
@@ -88,13 +89,19 @@ def _load_env() -> dict:
 
     # ── auto-detect YOLO model ────────────────────────────────────────────────
     model_path = os.environ.get("YOLO_MODEL_PATH", "")
+    if model_path:
+        model_candidate = Path(model_path)
+        model_abs = model_candidate if model_candidate.is_absolute() else (Path(__file__).parent / model_candidate)
+        if model_abs.exists():
+            model_path = str(model_abs)
     if not model_path or not Path(model_path).exists():
         # search common locations
         candidates = [
-            Path("yolo11n.pt"),
-            Path("yolo11s.pt"),
+            Path("models/yolov8m-ppe-safety.pt"),   # downloaded by download_ppe_model.py
+            Path("models/yolov8s-ppe-safety.pt"),
+            Path("models/yolov8n-ppe-safety.pt"),
             Path("models/yolo11-safety.pt"),
-            Path("models/yolo11n.pt"),
+            Path("yolo11n.pt"),
             Path("yolov8n.pt"),
         ]
         for c in candidates:
@@ -106,7 +113,7 @@ def _load_env() -> dict:
         if not model_path:
             LOGGER.error(
                 "No YOLO model found. Set YOLO_MODEL_PATH in .env or place "
-                "yolo11n.pt in %s", Path(__file__).parent
+                "a .pt model in %s", Path(__file__).parent
             )
             sys.exit(1)
 
@@ -166,10 +173,10 @@ async def run(
         )
     )
 
-    from supabase_logger import SupabaseLogger
-    logger: SupabaseLogger | None = None
+    logger = None
     if cfg["supabase_ready"]:
         try:
+            from supabase_logger import SupabaseLogger
             logger = SupabaseLogger(
                 supabase_url   = cfg["supabase_url"],
                 supabase_key   = cfg["supabase_key"],
@@ -191,33 +198,112 @@ async def run(
 
     # ── open capture device ────────────────────────────────────────────────
     src = int(camera_source) if str(camera_source).isdigit() else camera_source
+    is_video_file = isinstance(src, str) and not src.startswith(("rtsp://", "http://", "https://"))
+
     LOGGER.info("Opening camera: %s", src)
-    cap = cv2.VideoCapture(src)
+
+    # For webcam indices, try DirectShow backend first (better on Windows)
+    if isinstance(src, int):
+        cap = cv2.VideoCapture(src, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(src)
+    else:
+        cap = cv2.VideoCapture(src)
+
     if not cap.isOpened():
         LOGGER.error("Cannot open camera: %s", camera_source)
         sys.exit(1)
 
-    # Try to set a reasonable capture resolution
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT,  720)
+    # Camera settings (skip for video files — they have their own resolution)
+    if not is_video_file:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH,  1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT,  720)
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
 
-    frame_interval   = 1.0 / max(0.1, target_fps)  # seconds between inferences
+    # ── camera warmup — discard initial auto-exposure frames ───────────
+    if not is_video_file:
+        LOGGER.info("Warming up camera (discarding initial frames)...")
+        for _ in range(20):
+            cap.read()
+        import time as _t; _t.sleep(0.3)
+    else:
+        LOGGER.info("Video file source — skipping warmup")
+
+    # ── camera health check — verify we get usable frames ──────────────
+    ret, test_frame = cap.read()
+    if not ret or test_frame is None:
+        LOGGER.error("Camera/video read failed during health check!")
+        sys.exit(1)
+    # For video files, rewind to start after health check
+    if is_video_file:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+    import numpy as _np
+    frame_std = float(_np.std(test_frame))
+    frame_mean = float(_np.mean(test_frame))
+    h, w = test_frame.shape[:2]
+    LOGGER.info("Camera health: %dx%d  mean=%.1f  std=%.1f", w, h, frame_mean, frame_std)
+
+    if frame_std < 15.0:
+        LOGGER.warning(
+            "========================================\n"
+            "  CAMERA ISSUE DETECTED!\n"
+            "  Frame is nearly blank (std=%.1f)\n"
+            "  Possible causes:\n"
+            "    - Privacy shutter is CLOSED\n"
+            "    - Lens is covered / blocked\n"
+            "    - IR camera selected instead of RGB\n"
+            "  The system will still run, but detections\n"
+            "  will not work until the camera is fixed.\n"
+            "========================================",
+            frame_std,
+        )
+    else:
+        LOGGER.info("Camera feed looks good (std=%.1f) ✓", frame_std)
+
+    # target_fps: -1.0 = adaptive (auto), 0 = unlimited, >0 = hard cap
+    _ADAPTIVE = (target_fps < 0)
+    if _ADAPTIVE:
+        frame_interval = 0.0        # start unlimited; self-adjusts after first inference
+    elif target_fps == 0:
+        frame_interval = 0.0        # unlimited — run as fast as possible
+    else:
+        frame_interval = 1.0 / target_fps
+
     last_infer_ts    = 0.0
     last_sweep_ts    = time.time()
     frames_processed = 0
     consecutive_fails = 0
+    # ── real FPS tracking ───────────────────────────────────────────
+    fps_bucket_ts    = time.monotonic()
+    fps_bucket_count = 0
+    display_fps      = 0.0
 
+    fps_label = "auto" if _ADAPTIVE else ("unlimited" if target_fps == 0 else f"{target_fps:.1f}")
     LOGGER.info(
-        "Camera ready — processing at %.1f fps.  "
-        "Press Q or Esc in the display window to quit.",
-        target_fps,
+        "Camera ready — FPS mode: %s.  Press Q or Esc to quit.", fps_label
     )
+    window_name = f"Safety Monitor [{camera_id}]"
+    if display:
+        try:
+            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(window_name, 1280, 720)
+        except cv2.error:
+            LOGGER.warning("OpenCV GUI not available — switching to headless mode")
+            display = False
 
     try:
         while True:
             ret, frame = cap.read()
 
             if not ret:
+                # For video files: loop back to start
+                if is_video_file:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    LOGGER.info("Video file ended — looping back to start")
+                    continue
                 consecutive_fails += 1
                 if consecutive_fails > 30:
                     LOGGER.error("Camera read failed 30 times in a row. Exiting.")
@@ -234,38 +320,91 @@ async def run(
                     scorer.record_attendance(wid, present=False)
                 last_sweep_ts = time.time()
 
-            # ── raw video preview at full camera fps ───────────────────────
-            if display:
-                cv2.imshow(f"Safety Monitor [{camera_id}]", frame)
-
             # ── throttle inference to target_fps ──────────────────────────
             now = time.monotonic()
             if now - last_infer_ts < frame_interval:
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):  # Q or Esc
-                    LOGGER.info("Quit requested via keypress.")
-                    break
+                if display:
+                    preview = frame.copy()
+                    cv2.putText(
+                        preview,
+                        "LIVE INPUT (preview)",
+                        (12, 26),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.60,
+                        (0, 255, 180),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                    cv2.imshow(window_name, preview)
+                # Drain buffered frames so we always get the LATEST from camera
+                # when we next run inference — avoids processing stale frames
+                cap.grab()
+                if display:
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):  # Q or Esc
+                        LOGGER.info("Quit requested via keypress.")
+                        break
                 continue
             last_infer_ts = now
 
-            # ── encode frame to JPEG bytes ─────────────────────────────────
-            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            if not ok:
-                LOGGER.warning("JPEG encode failed — skipping frame.")
-                continue
-            image_bytes = buf.tobytes()
-
-            # ── run full inference pipeline ────────────────────────────────
+            # ── run full inference pipeline (NO JPEG encode/decode roundtrip) ─
+            # Pass the BGR numpy array directly — much faster than bytes path.
+            infer_start = time.monotonic()
             try:
-                result = await pipeline.analyze_frame(
-                    image_bytes=image_bytes,
+                result = await pipeline.analyze_frame_direct(
+                    frame=frame,
                     camera_id=camera_id,
                 )
             except Exception as exc:
                 LOGGER.exception("Inference error: %s", exc)
+                if display:
+                    err_frame = frame.copy()
+                    cv2.putText(
+                        err_frame,
+                        "Inference error - showing live input",
+                        (12, 26),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 0, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                    cv2.imshow(window_name, err_frame)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
+                        LOGGER.info("Quit requested via keypress.")
+                        break
                 continue
+            infer_ms = (time.monotonic() - infer_start) * 1000
 
             frames_processed += 1
+
+            # Log per-frame summary
+            det_count = len(result.raw_detections) if hasattr(result, 'raw_detections') else 0
+            if det_count > 0 or result.total_persons > 0:
+                LOGGER.info(
+                    "  frame#%d  detections=%d  persons=%d  violations=%d  infer=%.0fms",
+                    frames_processed, det_count, result.total_persons,
+                    len(result.violations), infer_ms,
+                )
+
+            # Adaptive FPS: set interval = measured inference time + 10 % buffer
+            # so the pipeline runs at ~100% utilisation without queuing.
+            if _ADAPTIVE:
+                frame_interval = (infer_ms / 1000.0) * 1.10
+
+            # Track real inference FPS
+            fps_bucket_count += 1
+            elapsed = now - fps_bucket_ts
+            if elapsed >= 2.0:
+                display_fps = fps_bucket_count / elapsed
+                fps_bucket_count = 0
+                fps_bucket_ts = now
+                LOGGER.info(
+                    "  infer FPS=%.1f  last_infer=%.0f ms%s",
+                    display_fps, infer_ms,
+                    "  [adaptive]" if _ADAPTIVE else "",
+                )
 
             # ── attendance tracking (debounce + check_in logic) ────────────
             for att in result.attendance_updates:
@@ -291,10 +430,27 @@ async def run(
                     scorer.record_violation(v.worker_id, v.violation_type)
 
             # ── annotate frame with boxes + labels ─────────────────────────
-            annotated = pipeline.annotate_frame(frame.copy(), result)
+            annotated = pipeline.annotate_frame(frame, result)            # Detection count overlay (bottom-left)
+            det_count = len(result.raw_detections) if hasattr(result, 'raw_detections') else 0
+            det_txt = f"Detections: {det_count} | Persons: {result.total_persons} | Violations: {len(result.violations)}"
+            cv2.putText(
+                annotated, det_txt,
+                (8, annotated.shape[0] - 12),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA,
+            )            # Overlay real FPS in top-right corner
+            if display_fps > 0:
+                fps_txt = f"inf {display_fps:.1f} fps"
+                (tw, th), _ = cv2.getTextSize(
+                    fps_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1
+                )
+                cv2.putText(
+                    annotated, fps_txt,
+                    (annotated.shape[1] - tw - 8, th + 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 200), 1, cv2.LINE_AA,
+                )
 
             if display:
-                cv2.imshow(f"Safety Monitor [{camera_id}] — ANALYSED", annotated)
+                cv2.imshow(window_name, annotated)
 
             # ── console summary ────────────────────────────────────────────
             if result.violations:
@@ -313,10 +469,12 @@ async def run(
                 LOGGER.info("CHECK-IN    cam=%-8s  workers=%s", camera_id, wids)
 
             # ── log to Supabase (non-blocking — schedule in background) ────
-            # Only log frames that have something worth recording
+            # Encode to JPEG lazily — only when there is something to upload.
             if logger and (result.violations or result.attendance_updates or result.actions):
+                ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                evidence_bytes = buf.tobytes() if ok else b""
                 asyncio.ensure_future(
-                    logger.log_frame_result(result, image_bytes)
+                    logger.log_frame_result(result, evidence_bytes)
                 )
 
             # ── stop conditions ────────────────────────────────────────────
@@ -324,14 +482,19 @@ async def run(
                 LOGGER.info("Reached max-frames=%d. Stopping.", max_frames)
                 break
 
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
-                LOGGER.info("Quit requested via keypress.")
-                break
+            if display:
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    LOGGER.info("Quit requested via keypress.")
+                    break
 
     finally:
         cap.release()
-        cv2.destroyAllWindows()
+        if display:
+            try:
+                cv2.destroyAllWindows()
+            except cv2.error:
+                pass
         LOGGER.info(
             "Shutdown complete.  Camera released.  Processed %d frames.",
             frames_processed,
@@ -347,15 +510,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--camera", default="0",
-        help="Camera index (0, 1 …) or RTSP / HTTP URL",
+        help=(
+            "Camera index (0, 1 …), RTSP/HTTP URL, or path to a video file "
+            "(e.g. construction.mp4). Use a video file to test without a physical camera."
+        ),
     )
     p.add_argument(
         "--camera-id", default="CAM_01",
         help="Logical camera identifier used in Supabase logs and storage paths",
     )
     p.add_argument(
-        "--fps", default=5.0, type=float,
-        help="Frames to run inference on per second (independent of camera fps)",
+        "--fps", default="auto",
+        help=(
+            "Max inference FPS. 'auto' (default) = adapt to hardware: "
+            "measures actual inference time and keeps up without queue buildup. "
+            "Use a number (e.g. 15) to hard-cap. Use 0 for unlimited."
+        ),
     )
     p.add_argument(
         "--no-display", action="store_true",
@@ -376,11 +546,22 @@ def main() -> None:
     )
 
     args = _build_parser().parse_args()
+    # Parse --fps: "auto" -> -1.0, "0" -> 0.0 (unlimited), else float cap
+    raw_fps = args.fps
+    if str(raw_fps).lower() == "auto":
+        fps_val: float = -1.0   # sentinel for adaptive mode
+    else:
+        try:
+            fps_val = float(raw_fps)
+        except ValueError:
+            print(f"ERROR: --fps must be a number or 'auto', got: {raw_fps}")
+            sys.exit(1)
+
     asyncio.run(
         run(
             camera_source = args.camera,
             camera_id     = args.camera_id,
-            target_fps    = args.fps,
+            target_fps    = fps_val,
             display       = not args.no_display,
             max_frames    = args.max_frames,
         )
