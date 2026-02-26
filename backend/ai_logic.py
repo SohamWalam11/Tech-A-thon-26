@@ -149,6 +149,9 @@ class PPEStatus(BaseModel):
     has_helmet:    bool = False
     has_vest:      bool = False
     has_shoes:     bool = False
+    has_gloves:    bool = False
+    has_mask:      bool | None = None   # None = not detected by model
+    has_suit:      bool = False
     carrying_tool: bool = False
     tool_label:    str | None = None
 
@@ -506,7 +509,13 @@ class SafetyAIPipeline:
 
             # Gloves
             direct_no_glove = self._direct_ppe_overlap(person.box, no_gloves)
-            has_gloves = (not direct_no_glove) and bool(gloves)
+            direct_glove    = self._direct_ppe_overlap(person.box, gloves)
+            if direct_no_glove:
+                has_gloves = False
+            elif direct_glove:
+                has_gloves = True
+            else:
+                has_gloves = False  # default: not detected = not wearing
 
             # Mask
             direct_no_mask = self._direct_ppe_overlap(person.box, no_masks)
@@ -524,6 +533,9 @@ class SafetyAIPipeline:
                 has_helmet=has_helmet,
                 has_vest=has_vest,
                 has_shoes=has_shoes,
+                has_gloves=has_gloves if isinstance(has_gloves, bool) else (not direct_no_glove and bool(gloves)),
+                has_mask=has_mask,
+                has_suit=bool(has_suit),
             )
 
             # Tool carrying
@@ -555,15 +567,17 @@ class SafetyAIPipeline:
                     {"reason": "no_safety_shoes_detected",
                      "direct_detection": direct_no_shoe}, camera_id))
 
-            if direct_no_glove:
+            if not ppe.has_gloves:
                 result.violations.append(self._make_violation(
                     "no_gloves", person, identity, ppe, None,
-                    {"reason": "no_gloves_detected"}, camera_id))
+                    {"reason": "no_gloves_detected",
+                     "direct_detection": direct_no_glove}, camera_id))
 
-            if has_mask is False:
+            if ppe.has_mask is False:
                 result.violations.append(self._make_violation(
                     "no_mask", person, identity, ppe, None,
-                    {"reason": "no_mask_detected"}, camera_id))
+                    {"reason": "no_mask_detected",
+                     "direct_detection": direct_no_mask}, camera_id))
 
             if ppe.carrying_tool:
                 vtype = "unsafe_tool_handling" if identity else "unauthorized_tool_possession"
@@ -792,9 +806,13 @@ class SafetyAIPipeline:
                 h_sym = "H:OK" if ppe.has_helmet else "H:NO"
                 v_sym = "V:OK" if ppe.has_vest   else "V:NO"
                 s_sym = "S:OK" if ppe.has_shoes  else "S:NO"
+                g_sym = "G:OK" if ppe.has_gloves else "G:NO"
+                m_sym = ("M:OK" if ppe.has_mask else "M:NO") if ppe.has_mask is not None else "M:--"
                 t_sym = f" T:{ppe.tool_label}" if ppe.carrying_tool else ""
-                strip = f"{h_sym} {v_sym} {s_sym}{t_sym}"
-                strip_color = GREEN if (ppe.has_helmet and ppe.has_vest) else RED
+                strip = f"{h_sym} {v_sym} {s_sym} {g_sym} {m_sym}{t_sym}"
+                all_ok = (ppe.has_helmet and ppe.has_vest and ppe.has_shoes
+                          and ppe.has_gloves and ppe.has_mask is not False)
+                strip_color = GREEN if all_ok else RED
                 cv2.putText(out, strip, (x1 + 4, y1 + 16),
                             FONT, FONT_SM, strip_color, 1, cv2.LINE_AA)
 

@@ -65,11 +65,28 @@ class SupabaseLogger:
         supabase_key: str,
         bucket: str = "safety-evidence",
         public_bucket: bool = False,
+        upload_timeout: float = 8.0,   # seconds before giving up on a frame upload
     ) -> None:
         self.client: Client = create_client(supabase_url, supabase_key)
-        self.bucket       = bucket
+        self.bucket        = bucket
         self.public_bucket = public_bucket
-
+        self.upload_timeout = upload_timeout
+        # Ensure bucket exists (creates if absent, ignores if present)
+        self._ensure_bucket()
+    def _ensure_bucket(self) -> None:
+        """Create storage bucket if it doesn't exist yet."""
+        try:
+            buckets = [b.name for b in self.client.storage.list_buckets()]
+            if self.bucket not in buckets:
+                self.client.storage.create_bucket(
+                    self.bucket,
+                    options={"public": self.public_bucket, "fileSizeLimit": 52_428_800}  # 50 MB
+                )
+                LOGGER.info("Created Supabase Storage bucket: %s", self.bucket)
+            else:
+                LOGGER.info("Supabase Storage bucket ready: %s", self.bucket)
+        except Exception as exc:
+            LOGGER.warning("Could not verify/create bucket '%s': %s", self.bucket, exc)
     # ── Storage ───────────────────────────────────────────────────────────────
 
     async def upload_frame(
@@ -100,20 +117,27 @@ class SupabaseLogger:
             resp = self.client.storage.from_(self.bucket).create_signed_url(
                 path=path, expires_in=86_400
             )
-            # supabase-py v1 / v2 key name differs
-            return (
+            signed = (
                 resp.get("signedURL")
                 or resp.get("signedUrl")
-                or resp.get("data", {}).get("signedUrl")
+                or (resp.get("data") or {}).get("signedUrl")
                 or path
             )
+            return signed
 
         try:
-            url = await asyncio.to_thread(_do)
-            LOGGER.debug("Uploaded frame %s → %s", frame_id, url)
+            url = await asyncio.wait_for(
+                asyncio.to_thread(_do),
+                timeout=self.upload_timeout,
+            )
+            LOGGER.debug("Uploaded frame %s → %s", frame_id[:8], url[:60])
             return url
+        except asyncio.TimeoutError:
+            LOGGER.warning("Storage upload timed out (%ss)  frame_id=%s  bucket=%s",
+                           self.upload_timeout, frame_id[:8], self.bucket)
+            return None
         except Exception as exc:
-            LOGGER.exception("Storage upload failed  frame_id=%s: %s", frame_id, exc)
+            LOGGER.exception("Storage upload failed  frame_id=%s: %s", frame_id[:8], exc)
             return None
 
     # ── Database helpers ──────────────────────────────────────────────────────

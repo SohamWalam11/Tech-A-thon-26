@@ -136,6 +136,7 @@ def _load_env() -> dict:
 
     return {
         "yolo_model_path":        model_path,
+        "conf_threshold":          float(os.environ.get("YOLO_CONF_THRESHOLD", "0.20")),
         "insightface_model_name": os.environ.get("INSIGHTFACE_MODEL",
                                   os.environ.get("INSIGHTFACE_MODEL_NAME", "buffalo_l")),
         "known_embeddings_dir":   known_dir,
@@ -170,6 +171,7 @@ async def run(
             yolo_model_path         = cfg["yolo_model_path"],
             insightface_model_name  = cfg["insightface_model_name"],
             known_embeddings_dir    = cfg["known_embeddings_dir"],
+            conf_threshold          = cfg["conf_threshold"],
         )
     )
 
