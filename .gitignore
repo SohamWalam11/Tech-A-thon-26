@@ -1,0 +1,17 @@
+# Python
+backend/.venv/
+backend/__pycache__/
+backend/.pytest_cache/
+
+# Environment secrets
+backend/.env
+contracts/.env
+
+# Node
+contracts/node_modules/
+contracts/artifacts/
+contracts/cache/
+
+# OS
+.DS_Store
+Thumbs.db
